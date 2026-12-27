@@ -19,12 +19,40 @@ func init() {
 	sources.Register(&Source{})
 }
 
-type Source struct{}
+type Source struct {
+	BaseURL    string
+	RefreshURL string
+	HTTPClient *http.Client
+}
 
 func (s *Source) Name() string  { return "pocketcasts" }
 func (s *Source) Label() string { return "Pocket Casts" }
 
-const defaultBaseURL = "https://api.pocketcasts.com"
+const (
+	defaultBaseURL    = "https://api.pocketcasts.com"
+	defaultRefreshURL = "https://refresh.pocketcasts.com"
+)
+
+func (s *Source) apiBaseURL() string {
+	if s.BaseURL != "" {
+		return s.BaseURL
+	}
+	return defaultBaseURL
+}
+
+func (s *Source) refreshBaseURL() string {
+	if s.RefreshURL != "" {
+		return s.RefreshURL
+	}
+	return defaultRefreshURL
+}
+
+func (s *Source) httpClient() *http.Client {
+	if s.HTTPClient != nil {
+		return s.HTTPClient
+	}
+	return &http.Client{Timeout: 30 * time.Second}
+}
 
 type Episode struct {
 	UUID         string `json:"uuid"`
@@ -52,103 +80,105 @@ type episodeListResponse struct {
 }
 
 func (s *Source) ValidateAuth(ctx context.Context, env map[string]string) error {
-	email := env["POCKETCASTS_EMAIL"]
-	password := env["POCKETCASTS_PASSWORD"]
-	if email == "" || password == "" {
-		return fmt.Errorf("POCKETCASTS_EMAIL and POCKETCASTS_PASSWORD are required")
-	}
-
-	body := loginRequest{Email: email, Password: password, Scope: "webplayer"}
-	buf, _ := json.Marshal(body)
-
-	req, err := http.NewRequestWithContext(ctx, "POST", defaultBaseURL+"/user/login", bytes.NewReader(buf))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("pocketcasts login failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("pocketcasts login failed with status %d", resp.StatusCode)
-	}
-	return nil
+	_, err := s.loginToken(ctx, env)
+	return err
 }
 
-func (s *Source) getToken(ctx context.Context, st *store.Store, env map[string]string) (string, error) {
-	// Try cached token in store first
-	if st != nil {
-		tok, err := st.GetAuthToken(ctx, s.Name())
-		if err == nil && tok != nil && tok.AccessToken != "" && tok.ExpiresAt.After(time.Now()) {
-			return tok.AccessToken, nil
-		}
-	}
-
+func (s *Source) loginToken(ctx context.Context, env map[string]string) (string, error) {
 	email := env["POCKETCASTS_EMAIL"]
 	password := env["POCKETCASTS_PASSWORD"]
 	if email == "" || password == "" {
-		return "", fmt.Errorf("pocketcasts credentials missing (POCKETCASTS_EMAIL and POCKETCASTS_PASSWORD required)")
+		return "", fmt.Errorf("POCKETCASTS_EMAIL and POCKETCASTS_PASSWORD are required")
 	}
 
 	body := loginRequest{Email: email, Password: password, Scope: "webplayer"}
 	buf, _ := json.Marshal(body)
 
-	req, err := http.NewRequestWithContext(ctx, "POST", defaultBaseURL+"/user/login", bytes.NewReader(buf))
+	req, err := http.NewRequestWithContext(ctx, "POST", s.apiBaseURL()+"/user/login", bytes.NewReader(buf))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.httpClient().Do(req)
 	if err != nil {
-		return "", fmt.Errorf("login failed: %w", err)
+		return "", fmt.Errorf("pocketcasts login failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("login failed with status %d", resp.StatusCode)
+		return "", fmt.Errorf("pocketcasts login failed with status %d", resp.StatusCode)
 	}
 
 	var lResp loginResponse
 	if err := json.NewDecoder(resp.Body).Decode(&lResp); err != nil {
 		return "", err
 	}
+	return lResp.Token, nil
+}
+
+func (s *Source) getToken(ctx context.Context, st *store.Store, env map[string]string) (string, bool, error) {
+	// Try cached token in store first
+	if st != nil {
+		tok, err := st.GetAuthToken(ctx, s.Name())
+		if err == nil && tok != nil && tok.AccessToken != "" && tok.ExpiresAt.After(time.Now()) {
+			return tok.AccessToken, true, nil
+		}
+	}
+
+	token, err := s.refreshToken(ctx, st, env)
+	return token, false, err
+}
+
+func (s *Source) refreshToken(ctx context.Context, st *store.Store, env map[string]string) (string, error) {
+	token, err := s.loginToken(ctx, env)
+	if err != nil {
+		return "", err
+	}
 
 	if st != nil {
 		_ = st.SetAuthToken(ctx, store.AuthToken{
 			Source:      s.Name(),
-			AccessToken: lResp.Token,
+			AccessToken: token,
 			ExpiresAt:   time.Now().Add(30 * 24 * time.Hour),
 		})
 	}
 
-	return lResp.Token, nil
+	return token, nil
 }
 
 func (s *Source) Sync(ctx context.Context, st *store.Store, env map[string]string, opts sources.SyncOptions) (*sources.SyncResult, error) {
-	token, err := s.getToken(ctx, st, env)
+	token, fromCache, err := s.getToken(ctx, st, env)
 	if err != nil {
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", defaultBaseURL+"/user/history", bytes.NewReader([]byte("{}")))
-	if err != nil {
-		return nil, err
+	doHistory := func(tok string) (*http.Response, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, "POST", s.apiBaseURL()+"/user/history", bytes.NewReader([]byte("{}")))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		return s.httpClient().Do(req)
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := doHistory(token)
 	if err != nil {
 		return nil, fmt.Errorf("fetch history: %w", err)
+	}
+	if resp.StatusCode == http.StatusUnauthorized && fromCache {
+		_ = resp.Body.Close()
+		token, err = s.refreshToken(ctx, st, env)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = doHistory(token)
+		if err != nil {
+			return nil, fmt.Errorf("fetch history: %w", err)
+		}
 	}
 	defer func() { _ = resp.Body.Close() }()
 

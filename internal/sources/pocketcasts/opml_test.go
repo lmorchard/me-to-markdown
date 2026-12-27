@@ -1,0 +1,292 @@
+package pocketcasts
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lmorchard/me-to-markdown/internal/store"
+)
+
+func TestFetchSubscriptionsAndBatching(t *testing.T) {
+	var loginCalls atomic.Int32
+	var exportCalls atomic.Int32
+
+	// Build 205 subscriptions to exercise batching (> 200 per request).
+	const totalPodcasts = 205
+	podcasts := make([]PodcastSubscription, totalPodcasts)
+	for i := range totalPodcasts {
+		folder := homeGridFolderUUID
+		if i < 2 {
+			folder = "folder-tech"
+		}
+		podcasts[i] = PodcastSubscription{
+			UUID:         fmt.Sprintf("pod-%03d", i),
+			Title:        fmt.Sprintf("Podcast %03d", i),
+			URL:          fmt.Sprintf("https://example.com/pod-%03d", i),
+			FolderUUID:   folder,
+			SortPosition: i,
+		}
+	}
+
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/login":
+			loginCalls.Add(1)
+			var req loginRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode login: %v", err)
+			}
+			_ = json.NewEncoder(w).Encode(loginResponse{Token: "fresh-token"})
+		case "/user/podcast/list":
+			if got := r.Header.Get("Authorization"); got == "Bearer stale-token" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			} else if got != "Bearer fresh-token" {
+				t.Fatalf("unexpected Authorization header: %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(SubscriptionList{
+				Podcasts: podcasts,
+				Folders: []PodcastFolder{
+					{FolderUUID: "folder-tech", Name: "Tech", SortPosition: 1},
+				},
+			})
+		default:
+			t.Fatalf("unexpected api path: %s", r.URL.Path)
+		}
+	}))
+	defer apiServer.Close()
+
+	refreshServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/import/export_feed_urls" {
+			t.Fatalf("unexpected refresh path: %s", r.URL.Path)
+		}
+		exportCalls.Add(1)
+		var req exportFeedURLsRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode export_feed_urls: %v", err)
+		}
+		if len(req.UUIDs) > exportFeedBatchSize {
+			t.Fatalf("batch size %d exceeds max %d", len(req.UUIDs), exportFeedBatchSize)
+		}
+		res := make(map[string]string, len(req.UUIDs))
+		for _, id := range req.UUIDs {
+			if id == "pod-204" {
+				continue // simulate one missing/private feed
+			}
+			res[id] = "https://feeds.example.com/" + id + ".xml"
+		}
+		_ = json.NewEncoder(w).Encode(exportFeedURLsResponse{
+			Status: "ok",
+			Result: res,
+		})
+	}))
+	defer refreshServer.Close()
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed a stale cached token to verify 401 refresh-and-retry.
+	if err := st.SetAuthToken(context.Background(), store.AuthToken{
+		Source:      "pocketcasts",
+		AccessToken: "stale-token",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("seed token: %v", err)
+	}
+
+	src := &Source{
+		BaseURL:    apiServer.URL,
+		RefreshURL: refreshServer.URL,
+	}
+	env := map[string]string{
+		"POCKETCASTS_EMAIL":    "user@example.com",
+		"POCKETCASTS_PASSWORD": "secret",
+	}
+
+	subs, err := src.FetchSubscriptions(context.Background(), st, env)
+	if err != nil {
+		t.Fatalf("FetchSubscriptions: %v", err)
+	}
+
+	if got := loginCalls.Load(); got != 1 {
+		t.Errorf("expected 1 login refresh call, got %d", got)
+	}
+	if got := exportCalls.Load(); got != 2 {
+		t.Errorf("expected 2 export_feed_urls batch calls for %d podcasts, got %d", totalPodcasts, got)
+	}
+	if len(subs.Podcasts) != totalPodcasts {
+		t.Fatalf("expected %d podcasts, got %d", totalPodcasts, len(subs.Podcasts))
+	}
+	if subs.Podcasts[0].FolderUUID != "folder-tech" {
+		t.Errorf("expected folder-tech preserved, got %q", subs.Podcasts[0].FolderUUID)
+	}
+	if subs.Podcasts[2].FolderUUID != "" {
+		t.Errorf("expected homeGridFolderUUID normalized to empty string, got %q", subs.Podcasts[2].FolderUUID)
+	}
+	if subs.Podcasts[0].FeedURL != "https://feeds.example.com/pod-000.xml" {
+		t.Errorf("unexpected FeedURL: %q", subs.Podcasts[0].FeedURL)
+	}
+	if subs.Podcasts[204].FeedURL != "" {
+		t.Errorf("expected empty FeedURL for pod-204, got %q", subs.Podcasts[204].FeedURL)
+	}
+}
+
+func TestRenderOPML(t *testing.T) {
+	subs := &SubscriptionList{
+		Folders: []PodcastFolder{
+			{FolderUUID: "f-news", Name: "News & Politics", SortPosition: 2},
+			{FolderUUID: "f-tech", Name: "Tech & Dev", SortPosition: 1},
+			{FolderUUID: "f-empty", Name: "Empty Folder", SortPosition: 3},
+		},
+		Podcasts: []PodcastSubscription{
+			{
+				UUID:         "p1",
+				Title:        "Zebra Show",
+				URL:          "https://zebra.example.com",
+				FeedURL:      "https://zebra.example.com/feed.xml",
+				FolderUUID:   homeGridFolderUUID,
+				SortPosition: 2,
+			},
+			{
+				UUID:         "p2",
+				Title:        "Alpha Tech",
+				URL:          "https://alpha.example.com",
+				FeedURL:      "https://alpha.example.com/rss",
+				FolderUUID:   "f-tech",
+				SortPosition: 2,
+			},
+			{
+				UUID:         "p3",
+				Title:        "Beta Tech",
+				FeedURL:      "https://beta.example.com/rss",
+				FolderUUID:   "f-tech",
+				SortPosition: 1,
+			},
+			{
+				UUID:         "p4",
+				Title:        "Daily News",
+				FeedURL:      "https://news.example.com/rss",
+				FolderUUID:   "f-news",
+				SortPosition: 1,
+			},
+			{
+				UUID:       "p5",
+				Title:      "Private Upload (No RSS)",
+				FolderUUID: "f-news",
+			},
+			{
+				UUID:         "p6",
+				Title:        "Orphan Folder Show",
+				FeedURL:      "https://orphan.example.com/rss",
+				FolderUUID:   "nonexistent-folder",
+				SortPosition: 1,
+			},
+		},
+	}
+
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+
+	t.Run("with folders", func(t *testing.T) {
+		var buf bytes.Buffer
+		res, err := RenderOPML(&buf, subs, OPMLOptions{
+			Title: "My Pocket Casts",
+			Flat:  false,
+			Now:   now,
+		})
+		if err != nil {
+			t.Fatalf("RenderOPML: %v", err)
+		}
+		if res.Exported != 5 {
+			t.Errorf("expected 5 exported, got %d", res.Exported)
+		}
+		if res.Folders != 2 {
+			t.Errorf("expected 2 non-empty folders, got %d", res.Folders)
+		}
+		if len(res.Skipped) != 1 || res.Skipped[0].UUID != "p5" {
+			t.Errorf("expected p5 skipped, got %+v", res.Skipped)
+		}
+
+		out := buf.String()
+		if !strings.HasPrefix(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n") {
+			t.Errorf("missing XML declaration: %q", out)
+		}
+
+		var doc opmlDocument
+		if err := xml.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatalf("unmarshal OPML: %v", err)
+		}
+		if doc.Version != "2.0" || doc.Head.Title != "My Pocket Casts" {
+			t.Errorf("unexpected doc header: %+v", doc)
+		}
+		// Expect 2 folder outlines + 2 unfoldered top-level feeds (p6 pos 1, p1 pos 2).
+		if len(doc.Body.Outlines) != 4 {
+			t.Fatalf("expected 4 top-level outlines, got %d: %+v", len(doc.Body.Outlines), doc.Body.Outlines)
+		}
+		if doc.Body.Outlines[0].Text != "Tech & Dev" || len(doc.Body.Outlines[0].Children) != 2 {
+			t.Fatalf("expected Tech & Dev first with 2 children, got %+v", doc.Body.Outlines[0])
+		}
+		if doc.Body.Outlines[0].Children[0].Text != "Beta Tech" || doc.Body.Outlines[0].Children[1].Text != "Alpha Tech" {
+			t.Errorf("unexpected child sort order in Tech & Dev: %+v", doc.Body.Outlines[0].Children)
+		}
+		if doc.Body.Outlines[1].Text != "News & Politics" || len(doc.Body.Outlines[1].Children) != 1 {
+			t.Fatalf("expected News & Politics second with 1 child, got %+v", doc.Body.Outlines[1])
+		}
+		if doc.Body.Outlines[2].Text != "Orphan Folder Show" || doc.Body.Outlines[3].Text != "Zebra Show" {
+			t.Errorf("unexpected unfoldered outlines: %+v %+v", doc.Body.Outlines[2], doc.Body.Outlines[3])
+		}
+		if doc.Body.Outlines[3].HTMLURL != "https://zebra.example.com" {
+			t.Errorf("expected htmlUrl on Zebra Show, got %+v", doc.Body.Outlines[3])
+		}
+	})
+
+	t.Run("flat", func(t *testing.T) {
+		var buf bytes.Buffer
+		res, err := RenderOPML(&buf, subs, OPMLOptions{
+			Flat: true,
+			Now:  now,
+		})
+		if err != nil {
+			t.Fatalf("RenderOPML flat: %v", err)
+		}
+		if res.Exported != 5 || res.Folders != 0 {
+			t.Errorf("unexpected flat result: %+v", res)
+		}
+
+		var doc opmlDocument
+		if err := xml.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatalf("unmarshal flat OPML: %v", err)
+		}
+		if doc.Head.Title != "Pocket Casts Subscriptions" {
+			t.Errorf("unexpected default title: %q", doc.Head.Title)
+		}
+		if len(doc.Body.Outlines) != 5 {
+			t.Fatalf("expected 5 flat outlines, got %d", len(doc.Body.Outlines))
+		}
+		gotTitles := make([]string, len(doc.Body.Outlines))
+		for i, o := range doc.Body.Outlines {
+			if len(o.Children) != 0 {
+				t.Errorf("flat outline should not have children: %+v", o)
+			}
+			gotTitles[i] = o.Text
+		}
+		wantTitles := []string{"Alpha Tech", "Beta Tech", "Daily News", "Orphan Folder Show", "Zebra Show"}
+		for i := range wantTitles {
+			if gotTitles[i] != wantTitles[i] {
+				t.Errorf("flat order[%d] = %q, want %q (all=%v)", i, gotTitles[i], wantTitles[i], gotTitles)
+				break
+			}
+		}
+	})
+}

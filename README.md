@@ -82,6 +82,7 @@ me-to-markdown export --since 7d --format json -o weeknotes.json
 |---|---|
 | `sync` | Fetch recent data from upstream APIs and update local SQLite cache. |
 | `export` | Query local SQLite cache and output Markdown, JSON, or JSONL. |
+| `opml` | Export Pocket Casts podcast subscriptions (with folders or `--flat`) as OPML 2.0. |
 | `status` | Display item counts, time ranges, and sync health per source. |
 | `list` | Show registered sources and their authentication status. |
 | `auth` | Walk interactive credential setup for any missing/expired sources. |
@@ -109,6 +110,16 @@ me-to-markdown export --since 7d --format json -o weeknotes.json
 | `--sync` | Trigger an automatic sync before querying | false |
 | `--include` | Comma-separated source slugs to export | all sources |
 | `--exclude` | Comma-separated source slugs to skip | none |
+
+### `opml` Flags
+
+Exports your current Pocket Casts subscriptions and folders as an OPML 2.0 feed list (using Pocket Casts' unofficial app/webplayer endpoints: `/user/podcast/list` and `refresh.pocketcasts.com/import/export_feed_urls`).
+
+| Flag | Description | Default |
+|---|---|---|
+| `-o`, `--output` | Output file | stdout |
+| `--flat` | Flatten folder hierarchy into a single alphabetical list | false |
+| `--title` | OPML document `<title>` | `Pocket Casts Subscriptions` |
 
 Source slugs: `mastodon`, `linkding`, `github`, `spotify`, `youtube`, `pocketcasts`.
 
