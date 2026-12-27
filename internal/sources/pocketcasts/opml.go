@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lmorchard/me-to-markdown/internal/store"
@@ -20,7 +22,8 @@ const (
 	// podcasts on the home grid.
 	homeGridFolderUUID = "973df93c-e4dc-41fb-879e-0c7b532ebb70"
 
-	exportFeedBatchSize = 200
+	exportFeedBatchSize  = 200
+	metadataFetchWorkers = 12
 )
 
 // PodcastSubscription represents a subscribed podcast returned by Pocket Casts.
@@ -132,7 +135,101 @@ func (s *Source) FetchSubscriptions(ctx context.Context, st *store.Store, env ma
 		list.Podcasts[i].FeedURL = strings.TrimSpace(feedURLs[list.Podcasts[i].UUID])
 	}
 
+	s.enrichPodcastMetadata(ctx, list.Podcasts)
+
 	return &list, nil
+}
+
+type podcastCacheResponse struct {
+	Podcast struct {
+		Title string `json:"title"`
+		URL   string `json:"url"`
+	} `json:"podcast"`
+}
+
+type podcastMetadata struct {
+	title string
+	url   string
+}
+
+func (s *Source) enrichPodcastMetadata(ctx context.Context, podcasts []PodcastSubscription) {
+	var indices []int
+	for i := range podcasts {
+		if podcasts[i].UUID == "" || strings.TrimSpace(podcasts[i].FeedURL) == "" {
+			continue
+		}
+		if strings.TrimSpace(podcasts[i].Title) != "" && strings.TrimSpace(podcasts[i].URL) != "" {
+			continue
+		}
+		indices = append(indices, i)
+	}
+	if len(indices) == 0 {
+		return
+	}
+
+	workers := metadataFetchWorkers
+	if len(indices) < workers {
+		workers = len(indices)
+	}
+
+	results := make([]podcastMetadata, len(podcasts))
+	jobs := make(chan int, len(indices))
+	for _, idx := range indices {
+		jobs <- idx
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				title, siteURL, ok := s.fetchPodcastMetadata(ctx, podcasts[idx].UUID)
+				if ok {
+					results[idx] = podcastMetadata{title: title, url: siteURL}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for _, idx := range indices {
+		if strings.TrimSpace(podcasts[idx].Title) == "" && results[idx].title != "" {
+			podcasts[idx].Title = results[idx].title
+		}
+		if strings.TrimSpace(podcasts[idx].URL) == "" && results[idx].url != "" {
+			podcasts[idx].URL = results[idx].url
+		}
+	}
+}
+
+func (s *Source) fetchPodcastMetadata(ctx context.Context, uuid string) (string, string, bool) {
+	endpoint := s.cacheBaseURL() + "/mobile/podcast/full/" + url.PathEscape(uuid)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", false
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return "", "", false
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", "", false
+	}
+
+	var out podcastCacheResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", "", false
+	}
+	return strings.TrimSpace(out.Podcast.Title), strings.TrimSpace(out.Podcast.URL), true
 }
 
 func (s *Source) fetchFeedURLs(ctx context.Context, uuids []string) (map[string]string, error) {
@@ -267,7 +364,7 @@ func RenderOPML(w io.Writer, subs *SubscriptionList, opts OPMLOptions) (OPMLResu
 	if opts.Flat {
 		sorted := append([]PodcastSubscription(nil), valid...)
 		sort.SliceStable(sorted, func(i, j int) bool {
-			li, lj := strings.ToLower(sorted[i].Title), strings.ToLower(sorted[j].Title)
+			li, lj := strings.ToLower(podcastLabel(sorted[i])), strings.ToLower(podcastLabel(sorted[j]))
 			if li != lj {
 				return li < lj
 			}
@@ -362,7 +459,7 @@ func sortPodcastsByPosition(podcasts []PodcastSubscription) {
 		if podcasts[i].SortPosition != podcasts[j].SortPosition {
 			return podcasts[i].SortPosition < podcasts[j].SortPosition
 		}
-		ti, tj := strings.ToLower(podcasts[i].Title), strings.ToLower(podcasts[j].Title)
+		ti, tj := strings.ToLower(podcastLabel(podcasts[i])), strings.ToLower(podcastLabel(podcasts[j]))
 		if ti != tj {
 			return ti < tj
 		}
@@ -370,11 +467,16 @@ func sortPodcastsByPosition(podcasts []PodcastSubscription) {
 	})
 }
 
-func podcastOutline(p PodcastSubscription) opmlOutline {
+func podcastLabel(p PodcastSubscription) string {
 	label := strings.TrimSpace(p.Title)
 	if label == "" {
 		label = p.FeedURL
 	}
+	return label
+}
+
+func podcastOutline(p PodcastSubscription) opmlOutline {
+	label := podcastLabel(p)
 	return opmlOutline{
 		Text:    label,
 		Title:   label,

@@ -22,6 +22,7 @@ func init() {
 type Source struct {
 	BaseURL    string
 	RefreshURL string
+	CacheURL   string
 	HTTPClient *http.Client
 }
 
@@ -31,6 +32,7 @@ func (s *Source) Label() string { return "Pocket Casts" }
 const (
 	defaultBaseURL    = "https://api.pocketcasts.com"
 	defaultRefreshURL = "https://refresh.pocketcasts.com"
+	defaultCacheURL   = "https://cache.pocketcasts.com"
 )
 
 func (s *Source) apiBaseURL() string {
@@ -45,6 +47,13 @@ func (s *Source) refreshBaseURL() string {
 		return s.RefreshURL
 	}
 	return defaultRefreshURL
+}
+
+func (s *Source) cacheBaseURL() string {
+	if s.CacheURL != "" {
+		return s.CacheURL
+	}
+	return defaultCacheURL
 }
 
 func (s *Source) httpClient() *http.Client {

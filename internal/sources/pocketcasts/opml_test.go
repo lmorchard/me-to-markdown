@@ -290,3 +290,109 @@ func TestRenderOPML(t *testing.T) {
 		}
 	})
 }
+
+func TestFetchSubscriptionsEnrichesMetadata(t *testing.T) {
+	var cacheCalls atomic.Int32
+
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/login":
+			_ = json.NewEncoder(w).Encode(loginResponse{Token: "tok"})
+		case "/user/podcast/list":
+			// Real Pocket Casts /user/podcast/list omits title and url.
+			_ = json.NewEncoder(w).Encode(SubscriptionList{
+				Podcasts: []PodcastSubscription{
+					{UUID: "u-z", FolderUUID: homeGridFolderUUID, SortPosition: 1},
+					{UUID: "u-a", FolderUUID: homeGridFolderUUID, SortPosition: 2},
+					{UUID: "u-missing-cache", FolderUUID: homeGridFolderUUID, SortPosition: 3},
+					{UUID: "u-no-feed", FolderUUID: homeGridFolderUUID, SortPosition: 4},
+				},
+			})
+		default:
+			t.Fatalf("unexpected api path: %s", r.URL.Path)
+		}
+	}))
+	defer apiServer.Close()
+
+	refreshServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(exportFeedURLsResponse{
+			Status: "ok",
+			Result: map[string]string{
+				"u-z":             "https://feeds.example.com/111.xml",
+				"u-a":             "https://feeds.example.com/999.xml",
+				"u-missing-cache": "https://feeds.example.com/private.xml",
+			},
+		})
+	}))
+	defer refreshServer.Close()
+
+	cacheServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cacheCalls.Add(1)
+		switch r.URL.Path {
+		case "/mobile/podcast/full/u-z":
+			_, _ = w.Write([]byte(`{"podcast":{"title":"Zeta Podcast","url":"https://zeta.example.com"}}`))
+		case "/mobile/podcast/full/u-a":
+			_, _ = w.Write([]byte(`{"podcast":{"title":"Alpha Podcast","url":"https://alpha.example.com"}}`))
+		case "/mobile/podcast/full/u-missing-cache":
+			w.WriteHeader(http.StatusNotFound)
+		case "/mobile/podcast/full/u-no-feed":
+			t.Fatalf("should not fetch metadata for podcast without feed URL")
+		default:
+			t.Fatalf("unexpected cache path: %s", r.URL.Path)
+		}
+	}))
+	defer cacheServer.Close()
+
+	src := &Source{
+		BaseURL:    apiServer.URL,
+		RefreshURL: refreshServer.URL,
+		CacheURL:   cacheServer.URL,
+	}
+	env := map[string]string{
+		"POCKETCASTS_EMAIL":    "user@example.com",
+		"POCKETCASTS_PASSWORD": "secret",
+	}
+
+	subs, err := src.FetchSubscriptions(context.Background(), nil, env)
+	if err != nil {
+		t.Fatalf("FetchSubscriptions: %v", err)
+	}
+
+	if got := cacheCalls.Load(); got != 3 {
+		t.Errorf("expected 3 cache calls (skipping feedless podcast), got %d", got)
+	}
+	if subs.Podcasts[0].Title != "Zeta Podcast" || subs.Podcasts[0].URL != "https://zeta.example.com" {
+		t.Errorf("expected u-z metadata enriched, got %+v", subs.Podcasts[0])
+	}
+	if subs.Podcasts[1].Title != "Alpha Podcast" || subs.Podcasts[1].URL != "https://alpha.example.com" {
+		t.Errorf("expected u-a metadata enriched, got %+v", subs.Podcasts[1])
+	}
+	if subs.Podcasts[2].Title != "" {
+		t.Errorf("expected empty title fallback on 404, got %q", subs.Podcasts[2].Title)
+	}
+
+	var buf bytes.Buffer
+	res, err := RenderOPML(&buf, subs, OPMLOptions{Flat: true})
+	if err != nil {
+		t.Fatalf("RenderOPML: %v", err)
+	}
+	if res.Exported != 3 || len(res.Skipped) != 1 {
+		t.Fatalf("unexpected OPMLResult: %+v", res)
+	}
+
+	var doc opmlDocument
+	if err := xml.Unmarshal(buf.Bytes(), &doc); err != nil {
+		t.Fatalf("unmarshal OPML: %v", err)
+	}
+	// Verify flat sort orders by enriched Title ("Alpha Podcast", "Zeta Podcast"),
+	// with the 404 fallback using FeedURL ("https://feeds.example.com/private.xml").
+	want := []string{"Alpha Podcast", "https://feeds.example.com/private.xml", "Zeta Podcast"}
+	for i, o := range doc.Body.Outlines {
+		if o.Text != want[i] {
+			t.Errorf("outline[%d].Text = %q, want %q", i, o.Text, want[i])
+		}
+	}
+	if doc.Body.Outlines[0].HTMLURL != "https://alpha.example.com" {
+		t.Errorf("expected htmlUrl on Alpha Podcast, got %+v", doc.Body.Outlines[0])
+	}
+}
