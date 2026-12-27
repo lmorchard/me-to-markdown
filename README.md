@@ -113,7 +113,7 @@ me-to-markdown export --since 7d --format json -o weeknotes.json
 
 ### `opml` Flags
 
-Exports your current Pocket Casts subscriptions and folders as an OPML 2.0 feed list (using Pocket Casts' unofficial app/webplayer endpoints: `/user/podcast/list` and `refresh.pocketcasts.com/import/export_feed_urls`).
+Exports your current Pocket Casts subscriptions and folders as an OPML 2.0 feed list (using Pocket Casts' unofficial endpoints: `/user/podcast/list`, `refresh.pocketcasts.com/import/export_feed_urls`, and `cache.pocketcasts.com/mobile/podcast/full/{uuid}`).
 
 | Flag | Description | Default |
 |---|---|---|
