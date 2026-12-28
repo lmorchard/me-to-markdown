@@ -130,9 +130,11 @@ func runAuthForTool(ctx context.Context, t registry.Tool, envFilePath string, in
 	}
 
 	for attempt := 1; attempt <= maxAuthAttempts; attempt++ {
-		// Always force=true inside the loop: by construction we've decided
-		// the tool needs (re-)auth, so don't skip-on-set.
-		err := handler(ctx, t, envFilePath, in, true)
+		// On the first attempt, honor --force so OAuth/login handlers reuse
+		// existing client IDs/secrets from env or env file instead of
+		// re-prompting. On retries, force re-prompt so bad values can be fixed.
+		attemptForce := force || attempt > 1
+		err := handler(ctx, t, envFilePath, in, attemptForce)
 		if err != nil {
 			fmt.Printf("Auth flow failed: %v\n", err)
 		} else {
@@ -228,12 +230,12 @@ func authMastodon(_ context.Context, _ registry.Tool, envFilePath string, in *bu
 	fmt.Println("Required scope: read:statuses")
 
 	updates := map[string]string{}
-	if v, err := promptKey(in, "MASTODON_SERVER", "Mastodon instance URL (e.g. https://mastodon.social): ", force, false); err != nil {
+	if v, err := promptKeyWithEnv(in, envFilePath, "MASTODON_SERVER", "Mastodon instance URL (e.g. https://mastodon.social): ", force, false); err != nil {
 		return err
 	} else if v != "" {
 		updates["MASTODON_SERVER"] = v
 	}
-	if v, err := promptKey(in, "MASTODON_ACCESS_TOKEN", "Mastodon access token: ", force, true); err != nil {
+	if v, err := promptKeyWithEnv(in, envFilePath, "MASTODON_ACCESS_TOKEN", "Mastodon access token: ", true, true); err != nil {
 		return err
 	} else if v != "" {
 		updates["MASTODON_ACCESS_TOKEN"] = v
@@ -246,12 +248,12 @@ func authLinkding(_ context.Context, _ registry.Tool, envFilePath string, in *bu
 	fmt.Println("Generate a Linkding API token under Settings → Integrations → REST API.")
 
 	updates := map[string]string{}
-	if v, err := promptKey(in, "LINKDING_URL", "Linkding instance URL (e.g. https://bookmarks.example.com): ", force, false); err != nil {
+	if v, err := promptKeyWithEnv(in, envFilePath, "LINKDING_URL", "Linkding instance URL (e.g. https://bookmarks.example.com): ", force, false); err != nil {
 		return err
 	} else if v != "" {
 		updates["LINKDING_URL"] = v
 	}
-	if v, err := promptKey(in, "LINKDING_TOKEN", "Linkding API token: ", force, true); err != nil {
+	if v, err := promptKeyWithEnv(in, envFilePath, "LINKDING_TOKEN", "Linkding API token: ", true, true); err != nil {
 		return err
 	} else if v != "" {
 		updates["LINKDING_TOKEN"] = v
@@ -260,13 +262,13 @@ func authLinkding(_ context.Context, _ registry.Tool, envFilePath string, in *bu
 }
 
 // authGitHub prompts for a personal access token.
-func authGitHub(_ context.Context, _ registry.Tool, envFilePath string, in *bufio.Reader, force bool) error {
+func authGitHub(_ context.Context, _ registry.Tool, envFilePath string, in *bufio.Reader, _ bool) error {
 	fmt.Println("Generate a GitHub fine-grained personal access token at:")
 	fmt.Println("  https://github.com/settings/personal-access-tokens/new")
 	fmt.Println("Required scopes: read:user (public activity is fine for the default flow)")
 
 	updates := map[string]string{}
-	if v, err := promptKey(in, "GITHUB_TOKEN", "GitHub access token: ", force, true); err != nil {
+	if v, err := promptKeyWithEnv(in, envFilePath, "GITHUB_TOKEN", "GitHub access token: ", true, true); err != nil {
 		return err
 	} else if v != "" {
 		updates["GITHUB_TOKEN"] = v
@@ -277,12 +279,14 @@ func authGitHub(_ context.Context, _ registry.Tool, envFilePath string, in *bufi
 // authSpotify ensures SPOTIFY_CLIENT_ID is set, then shells into
 // `spotify-to-markdown auth` for the browser OAuth flow.
 func authSpotify(ctx context.Context, t registry.Tool, envFilePath string, in *bufio.Reader, force bool) error {
-	fmt.Println("Create (or open) a Spotify Developer app at:")
-	fmt.Println("  https://developer.spotify.com/dashboard")
-	fmt.Println("Note the Client ID. (No client secret needed — PKCE flow.)")
-	fmt.Println("Register http://127.0.0.1:8888/callback as a Redirect URI.")
+	if force || !hasEnvConfig(envFilePath, "SPOTIFY_CLIENT_ID") {
+		fmt.Println("Create (or open) a Spotify Developer app at:")
+		fmt.Println("  https://developer.spotify.com/dashboard")
+		fmt.Println("Note the Client ID. (No client secret needed — PKCE flow.)")
+		fmt.Println("Register http://127.0.0.1:8888/callback as a Redirect URI.")
+	}
 
-	if v, err := promptKey(in, "SPOTIFY_CLIENT_ID", "Spotify Client ID: ", force, false); err != nil {
+	if v, err := promptKeyWithEnv(in, envFilePath, "SPOTIFY_CLIENT_ID", "Spotify Client ID: ", force, false); err != nil {
 		return err
 	} else if v != "" {
 		if err := envfile.Upsert(envFilePath, map[string]string{"SPOTIFY_CLIENT_ID": v}); err != nil {
@@ -301,21 +305,27 @@ func authSpotify(ctx context.Context, t registry.Tool, envFilePath string, in *b
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
-	return c.Run()
+	if err := c.Run(); err != nil {
+		return err
+	}
+	clearCachedAuthToken(ctx, t.Slug)
+	return nil
 }
 
 // authYouTube ensures YOUTUBE_CLIENT_ID + YOUTUBE_CLIENT_SECRET are set,
 // then shells into `youtube-to-markdown auth` for the browser OAuth flow.
 func authYouTube(ctx context.Context, t registry.Tool, envFilePath string, in *bufio.Reader, force bool) error {
-	fmt.Println("Create (or open) a Google Cloud OAuth 2.0 client at:")
-	fmt.Println("  https://console.cloud.google.com/apis/credentials")
-	fmt.Println("Note the Client ID and Client secret from the Cloud Console")
-	fmt.Println("credentials page — Google requires both even with PKCE.")
-	fmt.Println("Desktop-type clients accept loopback redirects (127.0.0.1) with no")
-	fmt.Println("URI registration; for Web-application clients, register")
-	fmt.Println("http://127.0.0.1:8888/callback as a Redirect URI.")
+	if force || !hasEnvConfig(envFilePath, "YOUTUBE_CLIENT_ID") || !hasEnvConfig(envFilePath, "YOUTUBE_CLIENT_SECRET") {
+		fmt.Println("Create (or open) a Google Cloud OAuth 2.0 client at:")
+		fmt.Println("  https://console.cloud.google.com/apis/credentials")
+		fmt.Println("Note the Client ID and Client secret from the Cloud Console")
+		fmt.Println("credentials page — Google requires both even with PKCE.")
+		fmt.Println("Desktop-type clients accept loopback redirects (127.0.0.1) with no")
+		fmt.Println("URI registration; for Web-application clients, register")
+		fmt.Println("http://127.0.0.1:8888/callback as a Redirect URI.")
+	}
 
-	if v, err := promptKey(in, "YOUTUBE_CLIENT_ID", "YouTube Client ID: ", force, false); err != nil {
+	if v, err := promptKeyWithEnv(in, envFilePath, "YOUTUBE_CLIENT_ID", "YouTube Client ID: ", force, false); err != nil {
 		return err
 	} else if v != "" {
 		if err := envfile.Upsert(envFilePath, map[string]string{"YOUTUBE_CLIENT_ID": v}); err != nil {
@@ -323,7 +333,7 @@ func authYouTube(ctx context.Context, t registry.Tool, envFilePath string, in *b
 		}
 	}
 
-	if v, err := promptKey(in, "YOUTUBE_CLIENT_SECRET", "YouTube Client secret: ", force, true); err != nil {
+	if v, err := promptKeyWithEnv(in, envFilePath, "YOUTUBE_CLIENT_SECRET", "YouTube Client secret: ", force, true); err != nil {
 		return err
 	} else if v != "" {
 		if err := envfile.Upsert(envFilePath, map[string]string{"YOUTUBE_CLIENT_SECRET": v}); err != nil {
@@ -342,7 +352,11 @@ func authYouTube(ctx context.Context, t registry.Tool, envFilePath string, in *b
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
-	return c.Run()
+	if err := c.Run(); err != nil {
+		return err
+	}
+	clearCachedAuthToken(ctx, t.Slug)
+	return nil
 }
 
 // authPocketcasts prompts for email + password, then shells into
@@ -395,9 +409,9 @@ func authPocketcasts(ctx context.Context, t registry.Tool, envFilePath string, i
 
 // promptOrReuse returns either a freshly prompted value or the
 // existing value (process env, then env file) for the given key,
-// matching the same skip-if-set semantics as promptKey.
+// matching the same skip-if-set semantics as promptKeyWithEnv.
 func promptOrReuse(in *bufio.Reader, envFilePath, key, prompt string, force, secret bool) (string, error) {
-	v, err := promptKey(in, key, prompt, force, secret)
+	v, err := promptKeyWithEnv(in, envFilePath, key, prompt, force, secret)
 	if err != nil {
 		return "", err
 	}
@@ -414,6 +428,35 @@ func promptOrReuse(in *bufio.Reader, envFilePath, key, prompt string, force, sec
 		}
 	}
 	return "", nil
+}
+
+// clearCachedAuthToken drops any stale OAuth token row in the unified
+// exhaust store so the next sync/validate imports the freshly authorized
+// token written by the legacy tool. Best-effort; errors are logged only.
+func clearCachedAuthToken(ctx context.Context, source string) {
+	st, err := GetStore()
+	if err != nil {
+		GetLogger().Debugf("clearCachedAuthToken(%s): open store: %v", source, err)
+		return
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.DeleteAuthToken(ctx, source); err != nil {
+		GetLogger().Debugf("clearCachedAuthToken(%s): delete: %v", source, err)
+	}
+}
+
+// hasEnvConfig reports whether key is non-empty in the process environment
+// or in the env file.
+func hasEnvConfig(envFilePath, key string) bool {
+	if os.Getenv(key) != "" {
+		return true
+	}
+	for _, e := range reloadEnv(envFilePath) {
+		if strings.HasPrefix(e, key+"=") && len(e) > len(key)+1 {
+			return true
+		}
+	}
+	return false
 }
 
 // stripEnvKeys returns env with any KEY=VALUE entries whose KEY is in
@@ -442,17 +485,16 @@ func stripEnvKeys(env []string, keys ...string) []string {
 	return out
 }
 
-// promptKey asks for the given env-var value. If the variable is
-// already present in the process env or in the env file, returns
-// "" (skip) unless force=true. secret=true reads with echo off.
-func promptKey(in *bufio.Reader, key, prompt string, force, secret bool) (string, error) {
+// promptKeyWithEnv asks for the given env-var value. If the variable is
+// already present in the process env or in envFilePath, returns "" (skip)
+// unless force=true. secret=true reads with echo off.
+func promptKeyWithEnv(in *bufio.Reader, envFilePath, key, prompt string, force, secret bool) (string, error) {
 	if !force {
 		if v := os.Getenv(key); v != "" {
 			fmt.Printf("%s is already set in the environment; skipping. (Use --force to re-prompt.)\n", key)
 			return "", nil
 		}
-		// Also check env-file value (loaded at startup).
-		for _, e := range envFileExtra {
+		for _, e := range reloadEnv(envFilePath) {
 			if strings.HasPrefix(e, key+"=") && len(e) > len(key)+1 {
 				fmt.Printf("%s is already set in the env file; skipping. (Use --force to re-prompt.)\n", key)
 				return "", nil
@@ -491,6 +533,9 @@ func readSecret(prompt string) (string, error) {
 // Used by handlers that need the live state of the file (after their
 // own writes) when launching a subprocess.
 func reloadEnv(path string) []string {
+	if path == "" {
+		return envFileExtra
+	}
 	entries, err := envfile.Load(path)
 	if err != nil {
 		return envFileExtra

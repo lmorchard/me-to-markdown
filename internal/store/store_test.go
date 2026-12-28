@@ -170,4 +170,35 @@ func TestStoreOperations(t *testing.T) {
 			t.Fatalf("expected at least 3 source stats, got %d", len(stats))
 		}
 	})
+
+	t.Run("auth token set and delete", func(t *testing.T) {
+		tok := AuthToken{
+			Source:       "youtube",
+			AccessToken:  "access-123",
+			RefreshToken: "refresh-456",
+			TokenType:    "Bearer",
+			Scope:        "readonly",
+			ExpiresAt:    t2,
+		}
+		if err := s.SetAuthToken(ctx, tok); err != nil {
+			t.Fatalf("SetAuthToken failed: %v", err)
+		}
+		got, err := s.GetAuthToken(ctx, "youtube")
+		if err != nil {
+			t.Fatalf("GetAuthToken failed: %v", err)
+		}
+		if got == nil || got.RefreshToken != "refresh-456" {
+			t.Fatalf("unexpected token: %+v", got)
+		}
+		if err := s.DeleteAuthToken(ctx, "youtube"); err != nil {
+			t.Fatalf("DeleteAuthToken failed: %v", err)
+		}
+		got, err = s.GetAuthToken(ctx, "youtube")
+		if err != nil {
+			t.Fatalf("GetAuthToken after delete failed: %v", err)
+		}
+		if got != nil {
+			t.Fatalf("expected nil token after delete, got %+v", got)
+		}
+	})
 }
