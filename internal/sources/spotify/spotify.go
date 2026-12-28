@@ -85,10 +85,9 @@ func (s *Source) getToken(ctx context.Context, st *store.Store, env map[string]s
 		tok, _ = st.GetAuthToken(ctx, s.Name())
 	}
 
-	// Try fallback from legacy database if not found in current store
-	if tok == nil || tok.AccessToken == "" {
-		legacyTok, lErr := loadLegacySpotifyToken()
-		if lErr == nil && legacyTok != nil {
+	// Prefer a newer token from the legacy database (e.g. after running `auth`).
+	if legacyTok, lErr := loadLegacySpotifyToken(); lErr == nil && legacyTok != nil {
+		if tok == nil || tok.AccessToken == "" || legacyTok.ExpiresAt.After(tok.ExpiresAt) {
 			tok = legacyTok
 			if st != nil {
 				_ = st.SetAuthToken(ctx, *tok)

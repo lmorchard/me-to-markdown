@@ -95,9 +95,8 @@ func (s *Source) getToken(ctx context.Context, st *store.Store, env map[string]s
 		tok, _ = st.GetAuthToken(ctx, s.Name())
 	}
 
-	if tok == nil || tok.AccessToken == "" {
-		legacyTok, lErr := loadLegacyYouTubeToken()
-		if lErr == nil && legacyTok != nil {
+	if legacyTok, lErr := loadLegacyYouTubeToken(); lErr == nil && legacyTok != nil {
+		if tok == nil || tok.AccessToken == "" || legacyTok.ExpiresAt.After(tok.ExpiresAt) {
 			tok = legacyTok
 			if st != nil {
 				_ = st.SetAuthToken(ctx, *tok)

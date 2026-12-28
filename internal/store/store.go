@@ -522,3 +522,8 @@ func (s *Store) SetAuthToken(ctx context.Context, tok AuthToken) error {
 	return err
 }
 
+// DeleteAuthToken removes any stored OAuth or bearer token for a source.
+func (s *Store) DeleteAuthToken(ctx context.Context, source string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_tokens WHERE source = ?;`, source)
+	return err
+}
