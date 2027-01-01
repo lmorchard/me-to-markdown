@@ -35,7 +35,7 @@ In late 2026, `me-to-markdown` was rewritten from an orchestrator of separate su
 
 ### Key Benefits
 
-1. **Single Binary**: All 6 sources are built directly into Go packages (`internal/sources/`). No package manager, no subprocess management, no release asset downloading.
+1. **Single Binary**: All 6 sources are built directly into Go packages (`internal/sources/`). No package manager, no release asset downloading. Sync and export run fully in-process; the three interactive auth flows for Spotify, YouTube, and Pocket Casts are the one exception — see [Interactive auth](#interactive-auth).
 2. **Decoupled Fetching & Output**:
    - `me-to-markdown sync` hits the APIs and incrementally updates the local SQLite cache.
    - `me-to-markdown export` queries the local SQLite cache in milliseconds. You can run export dozens of times while iterating on templates, prompts, or post drafts with zero network calls.
@@ -55,7 +55,22 @@ cd me-to-markdown
 make build
 ```
 
-Binary lands at `./bin/me-to-markdown`. Copy it to `~/.local/bin/` or anywhere on your `$PATH`.
+Binary lands at `./me-to-markdown` in the repository root. Copy it to `~/.local/bin/` or anywhere on your `$PATH`.
+
+### Dev iteration on a sibling tool
+
+Auth is the only path that shells out, so it is the only command affected by this gotcha. If you are editing `spotify-to-markdown`, `youtube-to-markdown`, or `pocketcasts-to-markdown`:
+
+1. Run `make build` in that repository.
+2. Make sure the fresh binary is the one `me-to-markdown` resolves: run it from a directory on `$PATH`, or copy it over the managed copy.
+3. Then run `me-to-markdown auth --tool <slug>`.
+
+Resolution order is `$PATH` first, then `$XDG_DATA_HOME/me-to-markdown/bin`. A stale copy in the managed directory wins whenever the fresh build is not on `$PATH`. That is the confusing case: `./youtube-to-markdown auth` uses your edit while `me-to-markdown auth --tool youtube` still runs the previous build. If the two disagree, compare the resolved path and hash:
+
+```sh
+command -v youtube-to-markdown                                    # first lookup
+ls -l "${XDG_DATA_HOME:-$HOME/.local/share}/me-to-markdown/bin/youtube-to-markdown"  # second lookup
+```
 
 ## Quick Start
 
@@ -122,6 +137,20 @@ Exports your current Pocket Casts subscriptions and folders as an OPML 2.0 feed 
 | `--title` | OPML document `<title>` | `Pocket Casts Subscriptions` |
 
 Source slugs: `mastodon`, `linkding`, `github`, `spotify`, `youtube`, `pocketcasts`.
+
+## Interactive auth
+
+`me-to-markdown auth` walks credential setup and, for three of the six sources, launches the browser login that the sibling tool owns. Those three cannot authenticate without it:
+
+| Source | Binary it runs |
+|---|---|
+| `spotify` | `spotify-to-markdown auth` |
+| `youtube` | `youtube-to-markdown auth` |
+| `pocketcasts` | `pocketcasts-to-markdown login --email … --password-stdin` |
+
+Mastodon, Linkding, and GitHub need only a token in the env file, and every command other than `auth` runs in-process.
+
+Resolution order is `$PATH` first, then `$XDG_DATA_HOME/me-to-markdown/bin` (default `~/.local/share/me-to-markdown/bin`). When neither location has the binary, the command fails with an error that names the binary and both places it looked.
 
 ## Credentials & Environment
 

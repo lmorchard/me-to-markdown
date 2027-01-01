@@ -33,10 +33,14 @@ func ManagedBinDir() string {
 	return filepath.Join(home, ".local", "share", "me-to-markdown", "bin")
 }
 
-// Resolve locates the binary by name. $PATH is checked first; failing that,
-// the managed directory is consulted. Returns the absolute path and a Source
-// tag identifying which lookup succeeded. NotFound is returned as a regular
-// error with a message pointing the user at `me-to-markdown install`.
+// Resolve locates a sibling `*-to-markdown` tool binary by name. $PATH is
+// checked first; failing that, the managed directory is consulted. Returns the
+// absolute path and a Source tag identifying which lookup succeeded.
+//
+// Only the interactive auth flows use this: they shell into the sibling tools
+// because those own the browser OAuth and login loops. Everything else runs
+// in-process. A tool that is missing from both locations is a setup problem,
+// so the error names the binary and both places it was looked for.
 func Resolve(binary string) (path string, source Source, err error) {
 	if p, lookErr := exec.LookPath(binary); lookErr == nil {
 		abs, _ := filepath.Abs(p)
@@ -48,5 +52,8 @@ func Resolve(binary string) (path string, source Source, err error) {
 		return managed, SourceManaged, nil
 	}
 
-	return "", "", fmt.Errorf("%s not found on $PATH or in %s — run `me-to-markdown install` to download release binaries", binary, ManagedBinDir())
+	return "", "", fmt.Errorf(
+		"%s not found: searched $PATH and %s. This command runs the sibling %s tool, "+
+			"so build it from its repository (make build, or go install) and put it on $PATH",
+		binary, ManagedBinDir(), binary)
 }
